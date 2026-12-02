@@ -32,6 +32,23 @@ export default function MyHorses() {
     enabled: !!user
   });
   
+  // How long each listing has been up, so the seller can renew it
+  const { data: renewalData } = useQuery<{ max_days: number; listings: { horse_id: number; days_listed: number | null; due: boolean }[] }>({
+    queryKey: ["/api/my-listing-renewals"],
+    enabled: !!user,
+  });
+  const renewalInfo = new Map((renewalData?.listings ?? []).map((l) => [l.horse_id, l]));
+
+  const handleRenew = async (horseId: number) => {
+    try {
+      await apiRequest("POST", `/api/horses/${horseId}/renew`);
+      await queryClient.invalidateQueries({ queryKey: ["/api/my-listing-renewals"] });
+      toast({ title: "Thank you", description: "Your listing will stay up for another 3 months." });
+    } catch {
+      toast({ title: "Error", description: "Could not renew the listing. Please try again.", variant: "destructive" });
+    }
+  };
+
   // Always refetch data when this page mounts to ensure fresh data
   useEffect(() => {
     const fetchFreshData = async () => {
@@ -131,13 +148,25 @@ export default function MyHorses() {
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {horses?.map((horse: Horse) => (
-              <div key={horse.id} className="relative h-full">
+              <div key={horse.id} className="relative flex h-full flex-col gap-2">
                 <HorseCard 
                   horse={horse} 
                   onShowMore={() => navigate(`/horse/${horse.id}`)} 
                   matchStatus={{ is_liked: undefined }}
                   showPriceOnMobile={true}
                 />
+                {(() => {
+                  const info = renewalInfo.get(horse.id);
+                  if (!info || info.days_listed === null) return null;
+                  return (
+                    <div className={`flex items-center justify-between gap-3 rounded-md px-3 py-2 text-sm ${info.due ? "border border-amber-300 bg-amber-50" : "bg-muted/50"}`}>
+                      <span>{info.due ? `Listed ${info.days_listed} days. Is it still for sale?` : `Listed ${info.days_listed} days ago`}</span>
+                      <Button size="sm" variant={info.due ? "default" : "outline"} onClick={() => handleRenew(horse.id)}>
+                        {info.due ? "Yes, renew" : "Renew"}
+                      </Button>
+                    </div>
+                  );
+                })()}
                 <div className="absolute top-3 right-3 flex gap-2">
                   <Button 
                     size="icon" 

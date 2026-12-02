@@ -16,6 +16,10 @@ import { createAuthToken, verifyAuthToken } from "./authToken";
 import { checkFavourite, checkConversation, HorsePermissionError } from "./horsePermissions";
 import { createAdminGuard } from "./adminPermissions";
 import { mayDeleteImage } from "./mediaPermissions";
+import { LISTING_MAX_DAYS, selectDue, groupByOwner, daysListed, signRenewToken, verifyRenewToken } from "./listingExpiry";
+import { getRenewals, renewListing, markNoticed, unmarkNoticed } from "./listingRenewalLog";
+import { sendListingRenewalEmail } from "./emailService";
+import { sendPushNotification } from "./pushNotifications";
 import { selectRecipients, greetingName, LAUNCH_CAMPAIGN_ID, CONTACT_EMAIL as LAUNCH_CONTACT } from "./appLaunchEmail";
 import { sentUserIds, claimRecipient, releaseRecipient } from "./appLaunchEmailLog";
 import { sendAppLaunchEmail } from "./emailService";
@@ -2900,6 +2904,150 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       launchJob.running = false;
       console.error("Launch email send error:", error);
+      if (!res.headersSent) return res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // ---- Listing renewals: sellers confirm every 3 months that a horse is still for sale ----
+  const renewSecret = () => process.env.SESSION_SECRET || "";
+
+  // The seller's own horses and how long each has been up (for the Renew button in My Horses).
+  app.get("/api/my-listing-renewals", isTokenAuthenticated, async (req: any, res) => {
+    try {
+      const [horses, renewals] = await Promise.all([storage.getHorses(), getRenewals()]);
+      const byHorse = new Map(renewals.map(x => [x.horse_id, x]));
+      const now = Date.now();
+      return res.json({
+        max_days: LISTING_MAX_DAYS,
+        listings: horses.filter(h => h.owner_id === req.userId).map(h => {
+          const days = daysListed(h as any, byHorse.get(h.id), now);
+          return { horse_id: h.id, days_listed: days, due: days !== null && days >= LISTING_MAX_DAYS };
+        }),
+      });
+    } catch (error) {
+      console.error("Listing renewals error:", error);
+      return res.status(500).json({ message: "Could not load listing ages" });
+    }
+  });
+
+  app.post("/api/horses/:id/renew", isTokenAuthenticated, async (req: any, res) => {
+    try {
+      const horse = await storage.getHorseById(parseInt(req.params.id));
+      if (!horse || horse.owner_id !== req.userId) return res.status(404).json({ message: "Horse not found" });
+      await renewListing(horse.id);
+      return res.json({ message: "Listing renewed", horse_id: horse.id });
+    } catch (error) {
+      console.error("Renew listing error:", error);
+      return res.status(500).json({ message: "Could not renew the listing" });
+    }
+  });
+
+  // One-tap link from the reminder email. Signed, expires, and can only renew the one horse named in it.
+  app.get("/api/listing/renew", async (req, res) => {
+    const page = (title: string, body: string) => res.type("html").send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title></head><body style="margin:0;background:#f4f2ec;font-family:Arial,Helvetica,sans-serif;color:#2b2b2b"><div style="max-width:520px;margin:12vh auto;padding:32px;background:#fff;border:1px solid #e8e3d3;border-radius:8px;text-align:center"><div style="font-weight:700;letter-spacing:3px;margin-bottom:20px">PRO HORSE MATCH</div>${body}</div></body></html>`);
+    try {
+      const horseId = verifyRenewToken(req.query.token, renewSecret());
+      const horse = horseId === null ? undefined : await storage.getHorseById(horseId);
+      if (!horse) return page("Link not valid", `<h2>This link is no longer valid</h2><p>Please log in and use the Renew button in My Horses.</p><p><a href="https://prohorsematch.com/my-horses" style="color:#8a6f3c">Go to My Horses</a></p>`);
+      await renewListing(horse.id);
+      const safeName = String(horse.name).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string));
+      return page("Listing renewed", `<h2>Thank you</h2><p><strong>${safeName}</strong> will stay listed for another 3 months.</p><p><a href="https://prohorsematch.com/my-horses" style="color:#8a6f3c">Go to My Horses</a></p>`);
+    } catch (error) {
+      console.error("Renew link error:", error);
+      return res.status(500).send("Something went wrong. Please try again.");
+    }
+  });
+
+  const renewalJob = { running: false, startedAt: 0, finishedAt: 0, total: 0, sent: 0, failed: 0 };
+
+  async function dueByOwner() {
+    const [horses, renewals, users] = await Promise.all([storage.getHorses(), getRenewals(), storage.getUsers()]);
+    const now = Date.now();
+    const all = selectDue(horses as any[], renewals, now);
+    const toNotice = selectDue(horses as any[], renewals, now, { skipRecentlyNoticed: true });
+    const userById = new Map(users.map(u => [u.id, u]));
+    return { all, owners: groupByOwner(toNotice), userById };
+  }
+
+  app.get("/api/admin/listing-renewals/status", async (_req: any, res) => {
+    try {
+      const { all, owners, userById } = await dueByOwner();
+      return res.json({
+        max_days: LISTING_MAX_DAYS,
+        dueListings: all.length,
+        ownersToNotify: Array.from(owners.keys()).filter(id => userById.get(id)?.email).length,
+        oldest: all.slice(0, 15).map(d => ({ name: d.horse.name, days: d.days, owner: userById.get(d.horse.owner_id)?.name || userById.get(d.horse.owner_id)?.username || "" })),
+        job: renewalJob,
+      });
+    } catch (error) {
+      console.error("Listing renewals status error:", error);
+      return res.status(500).json({ message: "Could not work out which listings are due" });
+    }
+  });
+
+  app.post("/api/admin/listing-renewals/preview", async (req: any, res) => {
+    try {
+      const admin = await storage.getUserById(req.userId!);
+      const ok = await sendListingRenewalEmail({
+        to: LAUNCH_CONTACT,
+        name: greetingName(admin || {}),
+        listings: [{ name: "Sample Horse", days: 95, renewUrl: "https://prohorsematch.com/my-horses" }],
+      });
+      return ok ? res.json({ success: true, message: `Preview sent to ${LAUNCH_CONTACT}` }) : res.status(500).json({ success: false, message: "The preview could not be sent" });
+    } catch (error) {
+      console.error("Listing renewal preview error:", error);
+      return res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  app.post("/api/admin/listing-renewals/send", async (req: any, res) => {
+    try {
+      if (renewalJob.running) return res.status(409).json({ message: "A send is already running" });
+      if (!renewSecret()) return res.status(500).json({ message: "SESSION_SECRET is not set, so renew links cannot be made" });
+      const { owners, userById } = await dueByOwner();
+      const targets = Array.from(owners.entries()).filter(([id]) => userById.get(id)?.email);
+      if (req.body?.confirmCount !== targets.length) {
+        return res.status(409).json({ message: `The number of owners changed to ${targets.length}. Reload the page and check it again.` });
+      }
+      Object.assign(renewalJob, { running: true, startedAt: Date.now(), finishedAt: 0, total: targets.length, sent: 0, failed: 0 });
+      res.status(202).json({ message: `Sending to ${targets.length} owners in the background`, job: renewalJob });
+
+      (async () => {
+        const now = Date.now();
+        for (const [ownerId, items] of targets) {
+          const owner = userById.get(ownerId)!;
+          const ids = items.map(i => i.horse.id);
+          try {
+            for (const id of ids) await markNoticed(id); // reserve first so a retry or restart cannot double-send
+            const ok = await sendListingRenewalEmail({
+              to: owner.email,
+              name: greetingName(owner),
+              listings: items.map(i => ({ name: i.horse.name, days: i.days, renewUrl: `https://prohorsematch.com/api/listing/renew?token=${signRenewToken(i.horse.id, renewSecret(), now)}` })),
+            });
+            if (ok) {
+              renewalJob.sent++;
+              sendPushNotification(ownerId, {
+                title: items.length > 1 ? "Are your listings still for sale?" : `Is ${items[0].horse.name} still for sale?`,
+                body: "Tap to confirm in My Horses, or remove it if it has sold.",
+                url: "/my-horses",
+                tag: `renew-${ownerId}`,
+              }, "updates").catch(() => {});
+            } else {
+              renewalJob.failed++;
+              for (const id of ids) await unmarkNoticed(id);
+            }
+          } catch (error) {
+            renewalJob.failed++;
+            for (const id of ids) await unmarkNoticed(id).catch(() => {});
+          }
+          await new Promise(resolve => setTimeout(resolve, 550));
+        }
+        renewalJob.running = false;
+        renewalJob.finishedAt = Date.now();
+      })();
+    } catch (error) {
+      renewalJob.running = false;
+      console.error("Listing renewal send error:", error);
       if (!res.headersSent) return res.status(500).json({ message: "Internal server error" });
     }
   });

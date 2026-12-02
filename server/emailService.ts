@@ -1,6 +1,7 @@
 import { MailService } from '@sendgrid/mail';
 import { verificationCodeFor } from './verificationCode';
 import { renderAppLaunchEmail, unsubscribeUrlFor, CONTACT_EMAIL } from './appLaunchEmail';
+import { renderListingRenewalEmail, type RenewalEmailListing } from './listingRenewalEmail';
 
 // Support both SendGrid and Resend
 let mailService: MailService | null = null;
@@ -1378,6 +1379,31 @@ export async function sendAppLaunchEmail(params: { to: string; name?: string }):
     return false;
   } catch (error) {
     console.error('App launch email service error:', error);
+    return false;
+  }
+}
+
+// "Is your horse still for sale?" notice to a seller. Sent by the admin tool in routes.ts.
+export async function sendListingRenewalEmail(params: { to: string; name?: string; listings: RenewalEmailListing[] }): Promise<boolean> {
+  const { subject, html, text } = renderListingRenewalEmail({ name: params.name, listings: params.listings, unsubscribeUrl: unsubscribeUrlFor(params.to) });
+  const headers = getUnsubscribeHeaders(params.to);
+  try {
+    if (resend) {
+      const { error } = await resend.emails.send({
+        from: 'Pro Horse Match <notifications@prohorsematch.com>',
+        to: [params.to], replyTo: CONTACT_EMAIL, subject, html, text, headers,
+      });
+      if (error) { console.error('Listing renewal email error:', error); return false; }
+      return true;
+    }
+    if (mailService) {
+      await mailService.send({ from: 'notifications@prohorsematch.com', replyTo: CONTACT_EMAIL, to: params.to, subject, html, text, headers });
+      return true;
+    }
+    console.warn('No email service configured - listing renewal email not sent');
+    return false;
+  } catch (error) {
+    console.error('Listing renewal email service error:', error);
     return false;
   }
 }

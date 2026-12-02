@@ -586,6 +586,85 @@ function AppLaunchEmailPanel() {
   );
 }
 
+function ListingRenewalPanel() {
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+  const [previewSent, setPreviewSent] = useState(false);
+
+  const { data } = useQuery<any>({
+    queryKey: ['/api/admin/listing-renewals/status'],
+    refetchInterval: (query: any) => (query?.state?.data?.job?.running ? 3000 : false),
+  });
+  const job = data?.job;
+
+  const previewMutation = useMutation({
+    mutationFn: () => apiRequest('POST', '/api/admin/listing-renewals/preview'),
+    onSuccess: () => {
+      setPreviewSent(true);
+      toast({ title: "Preview sent", description: "Check your inbox for the preview." });
+    },
+    onError: (error: any) => toast({ title: "Preview failed", description: error.message || "An error occurred", variant: "destructive" }),
+  });
+
+  const sendMutation = useMutation({
+    mutationFn: () => apiRequest('POST', '/api/admin/listing-renewals/send', { confirmCount: data?.ownersToNotify }),
+    onSuccess: () => {
+      toast({ title: "Sending started", description: "The reminders are going out one owner at a time. You can leave this page." });
+      queryClient.invalidateQueries({ queryKey: ['/api/admin/listing-renewals/status'] });
+    },
+    onError: (error: any) => toast({ title: "Not sent", description: error.message || "An error occurred", variant: "destructive" }),
+  });
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><Mail className="h-5 w-5" />Listings due for renewal</CardTitle>
+        <CardDescription>
+          Asks sellers whose horse has been listed for more than {data?.max_days ?? 90} days to confirm it is still for sale (one tap) or remove it. Each owner gets one email and a notification, and nobody is reminded about the same horse more than once a week. Nothing is hidden or deleted automatically yet.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {data ? (
+          <div className="rounded-md border p-4 text-sm space-y-2">
+            <p><strong>{data.dueListings}</strong> listings are due, belonging to <strong>{data.ownersToNotify}</strong> owners who can be reminded now.</p>
+            {data.oldest?.length > 0 && (
+              <ul className="text-muted-foreground list-disc pl-5">
+                {data.oldest.map((d: any, i: number) => (
+                  <li key={i}>{d.name} ({d.days} days{d.owner ? `, ${d.owner}` : ''})</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : (
+          <p className="text-sm text-muted-foreground">Checking which listings are due...</p>
+        )}
+
+        <div className="flex flex-wrap gap-3">
+          <Button variant="outline" onClick={() => previewMutation.mutate()} disabled={previewMutation.isPending || job?.running}>
+            {previewMutation.isPending ? 'Sending preview...' : 'Send a preview to me'}
+          </Button>
+          <Button
+            disabled={!previewSent || !data || data.ownersToNotify === 0 || sendMutation.isPending || job?.running}
+            onClick={() => {
+              if (confirm(`Send the reminder to ${data.ownersToNotify} owners now? This cannot be undone.`)) sendMutation.mutate();
+            }}
+          >
+            {data ? `Send to ${data.ownersToNotify} owners` : 'Send'}
+          </Button>
+        </div>
+        {!previewSent && <p className="text-xs text-muted-foreground">Send yourself the preview first. The send button unlocks after that.</p>}
+
+        {job && (job.running || job.finishedAt > 0) && (
+          <div className="rounded-md bg-muted p-4 text-sm">
+            {job.running ? 'Sending...' : 'Finished.'} Sent {job.sent} of {job.total}
+            {job.failed > 0 ? `, ${job.failed} failed (run it again to retry only those)` : ''}.
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function EmailAnnouncementPanel() {
   const { toast } = useToast();
   const [previewSent, setPreviewSent] = useState(false);
@@ -2585,6 +2664,7 @@ export default function AdminPage() {
             <EmailVerificationReminderPanel />
             <SubscriptionReminderPanel />
             <AppLaunchEmailPanel />
+            <ListingRenewalPanel />
             <EmailAnnouncementPanel />
           </TabsContent>
             </Tabs>
