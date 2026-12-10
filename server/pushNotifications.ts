@@ -38,7 +38,9 @@ export async function sendPushNotification(
   userId: number,
   payload: NotificationPayload,
   notificationType: 'matches' | 'messages' | 'updates' | 'digest'
-) {
+): Promise<PushReport> {
+  // What actually happened, so a failed send can be diagnosed instead of vanishing into the server log.
+  const report: PushReport = { firebaseReady: false, web: { sent: 0, failed: 0 }, phones: { found: 0, sent: 0, failed: 0, errors: [] } };
   try {
     const preferenceKey = preferenceMap[notificationType];
 
@@ -73,8 +75,10 @@ export async function sendPushNotification(
 
       try {
         await webpush.sendNotification(pushSubscription, JSON.stringify(notificationData));
+        report.web.sent++;
         console.log(`Web push notification sent to user ${userId} for ${notificationType}`);
       } catch (error: any) {
+        report.web.failed++;
         console.error(`Failed to send web push notification to user ${userId}:`, error);
 
         // If subscription is invalid (410 Gone or 404 Not Found), remove it
@@ -89,9 +93,11 @@ export async function sendPushNotification(
     const messaging = getFirebaseMessaging();
     let nativePromises: Promise<void>[] = [];
 
+    report.firebaseReady = Boolean(messaging);
     if (messaging) {
       const deviceTokens = await storage.getDeviceTokensByUserId(userId);
       const activeDeviceTokens = deviceTokens.filter(d => wantsNotification(d, preferenceKey as NotifyKey));
+      report.phones.found = activeDeviceTokens.length;
 
       nativePromises = activeDeviceTokens.map(async (device) => {
         try {
@@ -111,8 +117,11 @@ export async function sendPushNotification(
               },
             },
           });
+          report.phones.sent++;
           console.log(`FCM notification sent to user ${userId} (${device.platform}) for ${notificationType}`);
         } catch (error: any) {
+          report.phones.failed++;
+          report.phones.errors.push(`${device.platform}: ${error?.code || 'error'}${error?.message ? ` (${String(error.message).slice(0, 160)})` : ''}`);
           console.error(`Failed to send FCM notification to user ${userId}:`, error);
 
           // Remove tokens that are no longer valid
@@ -135,6 +144,23 @@ export async function sendPushNotification(
   } catch (error) {
     console.error(`Error sending push notifications to user ${userId}:`, error);
   }
+  return report;
+}
+
+export type PushReport = {
+  firebaseReady: boolean;
+  web: { sent: number; failed: number };
+  phones: { found: number; sent: number; failed: number; errors: string[] };
+};
+
+// One plain sentence for the admin test button.
+export function describePushReport(report: PushReport): string {
+  const phones = !report.firebaseReady
+    ? "Phones: not attempted, because the phone notification key (FIREBASE_SERVICE_ACCOUNT_KEY) is not set on the server."
+    : report.phones.found === 0
+      ? "Phones: none registered for this account."
+      : `Phones: ${report.phones.found} registered, ${report.phones.sent} sent, ${report.phones.failed} failed${report.phones.errors.length ? ` [${report.phones.errors.join("; ")}]` : ""}.`;
+  return `Browsers: ${report.web.sent} sent, ${report.web.failed} failed. ${phones}`;
 }
 
 // Convenience functions for different notification types

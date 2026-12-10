@@ -5791,27 +5791,20 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ message: "User ID is required" });
       }
 
-      // Get user's push subscriptions
+      // Browsers and phones are both tried; the reply says what happened to each.
       const subscriptions = await storage.getPushSubscriptionsByUserId(userId);
-      
-      if (subscriptions.length === 0) {
-        return res.status(404).json({ 
-          message: "No push subscriptions found for this user",
-          hint: "User needs to enable notifications first"
-        });
-      }
 
-      // Send test notification using the push notification system
-      const { sendPushNotification } = await import('./pushNotifications');
-      await sendPushNotification(userId, {
-        title: title || '🔔 Test Notification',
-        body: body || 'This is a test notification from ProHorseMatch admin panel. Your push notifications are working correctly!',
+      const { sendPushNotification, describePushReport } = await import('./pushNotifications');
+      const report = await sendPushNotification(userId, {
+        title: title || 'Test Notification',
+        body: body || 'This is a test notification from Pro Horse Match. Your notifications are working.',
         url: '/',
         tag: 'test-notification'
       }, 'messages'); // Use 'messages' type to ensure it's sent
 
-      return res.json({ 
-        message: "Test notification sent successfully",
+      return res.json({
+        message: describePushReport(report),
+        report,
         subscriptions: subscriptions.length,
         userId: userId
       });

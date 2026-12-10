@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { Button } from "@/components/ui/button";
@@ -39,14 +40,18 @@ export function PushNotificationTestPanel() {
     queryKey: ['/api/admin/push-subscriptions']
   });
 
+  // What the last test actually did, kept on screen so it can be read and screenshotted
+  const [lastResult, setLastResult] = useState("");
+
   const testNotificationMutation = useMutation({
     mutationFn: async ({ userId, title, body }: { userId: number; title?: string; body?: string }) => {
-      await apiRequest('POST', '/api/admin/test-notification', { userId, title, body });
+      return apiRequest('POST', '/api/admin/test-notification', { userId, title, body });
     },
-    onSuccess: () => {
+    onSuccess: (data: any) => {
+      setLastResult(data?.message || "Sent.");
       toast({
-        title: "Test notification sent!",
-        description: "Check your device for the notification",
+        title: "Test notification sent",
+        description: data?.message || "Check your device for the notification",
       });
     },
     onError: (error: any) => {
@@ -67,6 +72,11 @@ export function PushNotificationTestPanel() {
 
   return (
     <div className="space-y-6">
+      {lastResult ? (
+        <div className="rounded-md border border-amber-300 bg-amber-50 p-4 text-sm" data-testid="text-last-test-result">
+          <strong>Last test result:</strong> {lastResult}
+        </div>
+      ) : null}
       {/* Summary Stats */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <Card>
