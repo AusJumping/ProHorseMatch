@@ -6,13 +6,17 @@ import { apiRequest } from './queryClient';
 // ios/App/App/FCMTokenPlugin.swift). Android's FCM token comes directly
 // from the standard PushNotifications 'registration' event below.
 interface FCMTokenPluginPlugin {
-  addListener(eventName: 'fcmToken', listenerFunc: (data: { value: string }) => void): void;
+  addListener(eventName: 'fcmToken', listenerFunc: (data: { value: string }) => void): Promise<unknown> | void;
+  getToken(): Promise<{ value: string }>;
 }
 const FCMTokenPlugin = registerPlugin<FCMTokenPluginPlugin>('FCMTokenPlugin');
 
 let initialized = false;
+let lastRegisteredToken: string | null = null;
 
 async function registerDeviceToken(token: string) {
+  if (!token || token === lastRegisteredToken) return;
+  lastRegisteredToken = token;
   try {
     await apiRequest('POST', '/api/push/register-device', {
       token,
@@ -20,7 +24,22 @@ async function registerDeviceToken(token: string) {
     });
     console.log('Device registered for native push notifications');
   } catch (error) {
+    lastRegisteredToken = null; // let the next attempt try again
     console.error('Failed to register device token with server:', error);
+  }
+}
+
+// iOS: ask the app for its Firebase token directly, a few times, because the token can take a
+// moment to arrive after the phone registers with Apple. This does not rely on catching a
+// one-off event. Older app builds do not have getToken; the calls simply fail quietly there.
+function askIosForToken() {
+  for (const delay of [1000, 4000, 10000, 25000]) {
+    setTimeout(() => {
+      if (lastRegisteredToken) return;
+      FCMTokenPlugin.getToken()
+        .then((data) => registerDeviceToken(data.value))
+        .catch(() => {});
+    }, delay);
   }
 }
 
@@ -36,9 +55,15 @@ export function initNativePush() {
     // iOS: Capacitor's own 'registration' event gives a raw Apple device
     // token, not something Firebase can send to directly - wait for the
     // real FCM token instead.
-    FCMTokenPlugin.addListener('fcmToken', (data) => {
-      registerDeviceToken(data.value);
-    });
+    try {
+      Promise.resolve(
+        FCMTokenPlugin.addListener('fcmToken', (data) => {
+          registerDeviceToken(data.value);
+        }),
+      ).catch(() => {});
+    } catch {
+      // the plugin is missing in older app builds
+    }
   } else {
     // Android: Capacitor's push-notifications plugin already talks to
     // Firebase directly, so this token is a usable FCM token as-is.
@@ -70,5 +95,6 @@ export function initNativePush() {
       return;
     }
     await PushNotifications.register();
+    if (Capacitor.getPlatform() === 'ios') askIosForToken();
   });
 }
