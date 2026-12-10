@@ -338,6 +338,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Create user with verification fields
       const user = await storage.createUser({
         ...validatedData,
+        // Passwords are never stored as typed. (This route used to save them unscrambled until first login.)
+        password: await bcrypt.hash(validatedData.password, 12),
         is_selling: true,
         email_verified: false,
         verification_token: verificationToken,
@@ -374,26 +376,31 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Stops password guessing: after 10 wrong tries for one email address, that address must wait 15 minutes.
+  // Keyed by email only: behind the host's proxy every visitor shares one IP address.
+  const loginLimiter = new AttemptLimiter(10, 15 * 60 * 1000);
+
   app.post("/api/auth/login", async (req, res) => {
     try {
+      // Never log the request body here: it contains the password.
       console.log("=== LOGIN REQUEST START ===");
-      console.log("Login attempt:", req.body);
-      console.log("Request headers:", {
-        userAgent: req.headers['user-agent'],
-        origin: req.headers.origin,
-        referer: req.headers.referer
-      });
       const { email, password } = req.body;
-      
+
       if (!email || !password) {
         console.log("Login failed - Missing required fields");
         return res.status(400).json({ message: "Email and password are required" });
       }
-      
+
+      const loginKey = String(email).trim().toLowerCase();
+      if (loginLimiter.isBlocked(loginKey)) {
+        return res.status(429).json({ message: "Too many login attempts. Please wait 15 minutes and try again, or reset your password." });
+      }
+
       console.log("Login attempt for:", email);
       const user = await storage.getUserByEmail(email);
-      
+
       if (!user) {
+        loginLimiter.recordFailure(loginKey);
         console.log("Login failed - User not found:", email);
         return res.status(401).json({ message: "Invalid credentials" });
       }
@@ -412,9 +419,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       
       if (!passwordValid) {
+        loginLimiter.recordFailure(loginKey);
         console.log("Login failed - Invalid password for user:", email);
         return res.status(401).json({ message: "Invalid credentials" });
       }
+      loginLimiter.clear(loginKey);
 
       // Re-secure legacy plaintext passwords the first time their owner logs in.
       if (isLegacyPlaintext) {
@@ -2901,6 +2910,42 @@ export async function registerRoutes(app: Express): Promise<Server> {
       launchJob.running = false;
       console.error("Launch email send error:", error);
       if (!res.headersSent) return res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  // ---- Security clean-up: scramble any passwords that old code stored as typed (admin only) ----
+  const isScrambled = (value: unknown) => typeof value === "string" && /^\$2[aby]\$/.test(value);
+
+  app.get("/api/admin/security/password-check", async (_req: any, res) => {
+    try {
+      const users = await storage.getUsers();
+      const readable = users.filter(u => typeof u.password === "string" && u.password.length > 0 && !isScrambled(u.password)).length;
+      return res.json({ totalAccounts: users.length, readable });
+    } catch (error) {
+      console.error("Password check error:", error);
+      return res.status(500).json({ message: "Could not check stored passwords" });
+    }
+  });
+
+  app.post("/api/admin/security/password-cleanup", async (_req: any, res) => {
+    try {
+      const users = await storage.getUsers();
+      let fixed = 0;
+      let failed = 0;
+      for (const user of users) {
+        if (typeof user.password !== "string" || user.password.length === 0 || isScrambled(user.password)) continue;
+        try {
+          // The person's password does not change: it is only stored scrambled from now on. Logging in works as before.
+          await storage.updateUser(user.id, { password: await bcrypt.hash(user.password, 12) });
+          fixed++;
+        } catch {
+          failed++;
+        }
+      }
+      return res.json({ fixed, failed, message: `Scrambled ${fixed} stored passwords${failed ? `, ${failed} could not be updated` : ""}.` });
+    } catch (error) {
+      console.error("Password cleanup error:", error);
+      return res.status(500).json({ message: "The clean-up could not run" });
     }
   });
 

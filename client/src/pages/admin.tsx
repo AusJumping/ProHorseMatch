@@ -586,6 +586,49 @@ function AppLaunchEmailPanel() {
   );
 }
 
+function PasswordCleanupPanel() {
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+  const { data } = useQuery<any>({ queryKey: ['/api/admin/security/password-check'] });
+
+  const cleanupMutation = useMutation({
+    mutationFn: () => apiRequest('POST', '/api/admin/security/password-cleanup'),
+    onSuccess: (result: any) => {
+      toast({ title: "Clean-up finished", description: result?.message || "Done." });
+      queryClient.invalidateQueries({ queryKey: ['/api/admin/security/password-check'] });
+    },
+    onError: (error: any) => toast({ title: "Clean-up failed", description: error.message || "An error occurred", variant: "destructive" }),
+  });
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><CheckCircle className="h-5 w-5" />Security check: stored passwords</CardTitle>
+        <CardDescription>
+          Passwords should be stored scrambled so nobody can read them. Older accounts may still have one stored as typed. The clean-up scrambles those. Nobody's password changes and nobody is logged out.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {data ? (
+          <p className="text-sm">
+            <strong>{data.readable}</strong> of {data.totalAccounts} accounts have a password stored in readable form.
+          </p>
+        ) : (
+          <p className="text-sm text-muted-foreground">Checking...</p>
+        )}
+        <Button
+          disabled={!data || data.readable === 0 || cleanupMutation.isPending}
+          onClick={() => {
+            if (confirm(`Scramble the ${data.readable} readable passwords now? Members will not notice any change.`)) cleanupMutation.mutate();
+          }}
+        >
+          {cleanupMutation.isPending ? 'Working...' : data && data.readable === 0 ? 'Nothing to fix' : 'Scramble them now'}
+        </Button>
+      </CardContent>
+    </Card>
+  );
+}
+
 function EmailAnnouncementPanel() {
   const { toast } = useToast();
   const [previewSent, setPreviewSent] = useState(false);
@@ -2584,6 +2627,7 @@ export default function AdminPage() {
           <TabsContent value="email" className="space-y-6">
             <EmailVerificationReminderPanel />
             <SubscriptionReminderPanel />
+            <PasswordCleanupPanel />
             <AppLaunchEmailPanel />
             <EmailAnnouncementPanel />
           </TabsContent>
