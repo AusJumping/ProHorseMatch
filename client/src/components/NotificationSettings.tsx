@@ -10,6 +10,7 @@ import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { Capacitor } from "@capacitor/core";
 import { NotificationDeviceCheck } from "./NotificationDeviceCheck";
+import { getNativePushDebug } from "@/lib/nativePush";
 import { AUTO_PUSH_OPT_OUT_KEY, hasCurrentWebPushSubscription, isEmbeddedPage, isIOSDevice, isIOSBrowserTab, supportsWebPushHere } from "@/lib/webPushSupport";
 
 function urlBase64ToUint8Array(base64String: string) {
@@ -39,6 +40,16 @@ export function NotificationSettings() {
   const isEmbedded = isEmbeddedPage();
   const supportsNotifications = supportsWebPushHere();
   
+  // In the phone app, show how far push registration got (refreshed while it is still in progress)
+  const [phoneCheck, setPhoneCheck] = useState("");
+  useEffect(() => {
+    if (!isNativeApp) return;
+    const update = () => setPhoneCheck(getNativePushDebug());
+    update();
+    const timer = window.setInterval(update, 3000);
+    return () => window.clearInterval(timer);
+  }, [isNativeApp]);
+
   // Check if PWA is installed and detect iOS
   useEffect(() => {
     const checkPWAInstalled = () => {
@@ -378,6 +389,9 @@ export function NotificationSettings() {
                     ? "Your account has subscriptions saved, but this browser is not enabled"
                     : "Enable to get instant updates"}
             </p>
+            {isNativeApp && phoneCheck ? (
+              <p className="mt-2 text-xs text-muted-foreground" data-testid="text-phone-check">{phoneCheck}</p>
+            ) : null}
           </div>
           
           {supportsNotifications && permission !== 'denied' && (

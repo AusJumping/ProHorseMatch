@@ -14,17 +14,45 @@ const FCMTokenPlugin = registerPlugin<FCMTokenPluginPlugin>('FCMTokenPlugin');
 let initialized = false;
 let lastRegisteredToken: string | null = null;
 
+// A plain record of how far phone registration got, shown on the notification settings screen so a
+// problem can be pinned to one step instead of guessed at. Holds no tokens or personal details.
+const debug = {
+  started: false,
+  permission: 'not checked',
+  bridge: 'not checked',
+  appleToken: 'waiting',
+  pushToken: 'waiting',
+  server: 'waiting',
+  error: '',
+};
+
+export function getNativePushDebug(): string {
+  if (!Capacitor.isNativePlatform()) return '';
+  if (!debug.started) return 'Phone check: not started (log in first).';
+  return `Phone check: permission ${debug.permission}; app bridge ${debug.bridge}; Apple address ${debug.appleToken}; push address ${debug.pushToken}; saved to server ${debug.server}${debug.error ? `; note: ${debug.error}` : ''}.`;
+}
+
+function describe(error: unknown): string {
+  const text = error instanceof Error ? error.message : typeof error === 'string' ? error : JSON.stringify(error);
+  return (text || 'unknown').slice(0, 140);
+}
+
 async function registerDeviceToken(token: string) {
-  if (!token || token === lastRegisteredToken) return;
+  if (!token) return;
+  debug.pushToken = 'received';
+  if (token === lastRegisteredToken) return;
   lastRegisteredToken = token;
   try {
     await apiRequest('POST', '/api/push/register-device', {
       token,
       platform: Capacitor.getPlatform(),
     });
+    debug.server = 'yes';
     console.log('Device registered for native push notifications');
   } catch (error) {
     lastRegisteredToken = null; // let the next attempt try again
+    debug.server = 'failed';
+    debug.error = `server: ${describe(error)}`;
     console.error('Failed to register device token with server:', error);
   }
 }
@@ -38,7 +66,10 @@ function askIosForToken() {
       if (lastRegisteredToken) return;
       FCMTokenPlugin.getToken()
         .then((data) => registerDeviceToken(data.value))
-        .catch(() => {});
+        .catch((error) => {
+          debug.pushToken = 'not received';
+          debug.error = `push address: ${describe(error)}`;
+        });
     }, delay);
   }
 }
@@ -50,8 +81,10 @@ export function initNativePush() {
   if (initialized) return;
   if (!Capacitor.isNativePlatform()) return;
   initialized = true;
+  debug.started = true;
 
   if (Capacitor.getPlatform() === 'ios') {
+    debug.bridge = Capacitor.isPluginAvailable('FCMTokenPlugin') ? 'loaded' : 'missing (older app version)';
     // iOS: Capacitor's own 'registration' event gives a raw Apple device
     // token, not something Firebase can send to directly - wait for the
     // real FCM token instead.
@@ -64,15 +97,22 @@ export function initNativePush() {
     } catch {
       // the plugin is missing in older app builds
     }
+    PushNotifications.addListener('registration', () => {
+      debug.appleToken = 'received';
+    });
   } else {
+    debug.bridge = 'not needed';
     // Android: Capacitor's push-notifications plugin already talks to
     // Firebase directly, so this token is a usable FCM token as-is.
     PushNotifications.addListener('registration', (token) => {
+      debug.appleToken = 'not needed';
       registerDeviceToken(token.value);
     });
   }
 
   PushNotifications.addListener('registrationError', (error) => {
+    debug.appleToken = 'failed';
+    debug.error = `registration: ${describe((error as any)?.error ?? error)}`;
     console.error('Push registration error:', error);
   });
 
@@ -84,17 +124,22 @@ export function initNativePush() {
     }
   });
 
-  PushNotifications.checkPermissions().then(async (status) => {
-    let permission = status.receive;
-    if (permission === 'prompt' || permission === 'prompt-with-rationale') {
-      const requested = await PushNotifications.requestPermissions();
-      permission = requested.receive;
-    }
-    if (permission !== 'granted') {
-      console.log('Push notification permission not granted');
-      return;
-    }
-    await PushNotifications.register();
-    if (Capacitor.getPlatform() === 'ios') askIosForToken();
-  });
+  PushNotifications.checkPermissions()
+    .then(async (status) => {
+      let permission = status.receive;
+      if (permission === 'prompt' || permission === 'prompt-with-rationale') {
+        const requested = await PushNotifications.requestPermissions();
+        permission = requested.receive;
+      }
+      debug.permission = permission;
+      if (permission !== 'granted') {
+        console.log('Push notification permission not granted');
+        return;
+      }
+      await PushNotifications.register();
+      if (Capacitor.getPlatform() === 'ios') askIosForToken();
+    })
+    .catch((error) => {
+      debug.error = `setup: ${describe(error)}`;
+    });
 }
